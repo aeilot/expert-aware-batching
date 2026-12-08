@@ -57,8 +57,8 @@ Results are written to `results/`.
 | Request arrivals: all at once, Poisson, bursts (subagent fan-out) | ✅ |
 | Bytes per expert copy (DeepSeek-V4-Flash: MXFP4, INT8, FP8, BF16) | ✅ |
 | FIFO baselines: how much does mixing requests cost? | ✅ |
-| Scheduling Oracle: the upper bound on what batching can save | ⏳ next |
-| Expert-aware schedulers: admission vs. sub-batching, routing signatures, wait caps | ⏳ |
+| Scheduling Oracles: admission and sub-batching, with horizon, time slicing and exhaustive search | ✅ |
+| Deployable expert-aware schedulers (decode-history signatures, no future routes) | ⏳ |
 | Real agent arrival timelines ([cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126)) | ⏳ |
 
 ## Results so far
@@ -84,7 +84,35 @@ step then needs several waves and reloads most experts anyway, so more requests 
 the steps where a batching policy can choose which requests to run.
 
 The gap to a single request is not all recoverable: running one request at a time costs
-throughput. A scheduling Oracle comes next to bound what regrouping can save.
+throughput.
+
+**Clairvoyant Oracles recover little of it.** The Oracles below see every request's future
+routes, so a deployable scheduler can only do worse. Full tables:
+[admission](results/oracle-admission-sample100.md),
+[sub-batching](results/oracle-subbatch-sample100.md),
+[stronger sub-batching Oracles](results/oracle-strong-sample100.md).
+
+The table gives page-ins per token relative to what SGLang does today. Admission is compared
+with FIFO admission. Sub-batching is compared with decoding the whole pool every step.
+
+| K / E | Admission Oracle (batch 4 / 8) | Best sub-batching Oracle (8→4 / 16→8) |
+|---|---:|---:|
+| 10% | −3% / −3% | −14% / +3% |
+| 25% | −6% / −6% | −9% / −9% |
+| 50% | −10% / −11% | −4% / −6% |
+
+- **Admission** costs no latency: every admitted request decodes every step. The Oracle only
+  reorders the next `batch` waiting requests, using their next 128 tokens.
+- **Sub-batching** decodes half the pool per step. Each request therefore gets a token every
+  ~2 steps instead of every step. The best variants also hold a group for 16 steps, which
+  stalls requests for up to 33 steps. Decoding a smaller group in round robin costs more than
+  decoding the whole pool. Exhaustive group search matches greedy. Scoring by future tokens
+  helps at K=50% but not at K=10%. Most of the time-slicing gain also appears without any
+  expert awareness (round robin with the same hold).
+
+None of these Oracles reaches the RFC's 20–30% target on this data. Two things remain
+untested: wider admission windows and arrival-driven (open) workloads. The data also has the
+limitations listed under [Data](#data): 100 requests, decode only, LRU residency.
 
 ## What is modeled
 
