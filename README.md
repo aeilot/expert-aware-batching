@@ -1,116 +1,124 @@
 # expert-aware-batching
 
-Offline replay for [sgl-project/sglang#55997](https://github.com/sgl-project/sglang/issues/55997)
-(Expert-Aware Decode Batching for Paged Experts), milestone **M0**: before changing SGLang's
-scheduler, estimate how many host-to-device expert copies different decode batching policies
-would save under a fixed per-layer expert cache.
+**How many expert copies could smarter decode batching save in SGLang Paged Experts?**
 
-It builds on [ExpertCacheBenchmark](https://github.com/pachi-33/ExpertCacheBenchmark) (ECB),
-used as a pinned dependency. ECB replays recorded expert routes; this repository adds plugins:
+[SGLang Paged Experts](https://docs.sglang.io/docs/advanced_features/paged_experts) keeps only K
+of each MoE layer's experts on the GPU and copies the rest from host memory on demand. When
+concurrent decode requests are batched together, their experts add up, the K slots thrash, and
+host-to-device copies stall decode.
+[sglang#55997](https://github.com/sgl-project/sglang/issues/55997) proposes grouping requests
+that use similar experts into the same batch.
 
-| Piece | Status |
-|---|---|
-| `eab.policies:PagedLRU`: SGLang Paged Experts residency (device and host decision paths) | done |
-| `eab.arrivals`: arrivals (all at once, Poisson, bursts) and a FIFO scheduler that honours them | done |
-| `eab.expert_bytes`: bytes per expert page-in (DeepSeek-V4-Flash, several formats) | done |
-| FIFO baselines (`scripts/sweep_fifo.py closed` / `open`) | done |
-| Scheduling Oracle (future routes) | planned |
-| Expert-aware schedulers (decode-history signatures, admission / sub-batching, wait caps) | planned |
-| cc-traces arrival timelines | planned |
+This repository is the RFC's **M0: an offline trace replay**. Before anyone changes SGLang's
+scheduler, it measures how many expert copies different batching policies would save, using
+real routing traces and a faithful model of Paged Experts' cache.
 
-## Why replay works
+## How it works
 
-A token's routing depends only on that token, not on which other requests share its batch.
-Routes recorded once can therefore be regrouped into any batch composition offline, and the
-cache simulator counts the experts each composition would have to page in.
+A token's routing depends only on that token, not on which other requests share its batch. So
+routes recorded once can be regrouped into any batch composition offline:
 
-## Setup
+```
+recorded routes ──▶ scheduler ──▶ Paged Experts cache model ──▶ expert copies per token
+(per request,       (FIFO, expert-aware,   (K slots per layer,          (count and bytes)
+ token, layer)       Oracle, ...)            SGLang's LRU rules)
+```
 
-Python 3.11 or later.
+It runs on CPU in minutes, with no GPU and no model. It is built on
+[ExpertCacheBenchmark](https://github.com/pachi-33/ExpertCacheBenchmark) (ECB), a trace-replay
+harness used here as a pinned dependency. This repository adds the pieces specific to Paged
+Experts and batching as ECB plugins.
+
+## Quick start
+
+Requires Python 3.11 or later.
 
 ```bash
 python -m venv .venv
 .venv/bin/pip install -e . huggingface_hub
+
+# 100-request sample of the ECB traces (14 MB)
 .venv/bin/hf download pachi33/ExpertCacheBenchmark --repo-type dataset \
   --revision e57d183b4bf9f0b6bc083c7cf804843b4a7d60a0 \
   --include "router_results_sample100/**" --local-dir dataset
-.venv/bin/expertcache validate dataset/router_results_sample100/benchmark.json
-.venv/bin/python -m unittest discover -s tests -v
+
+.venv/bin/python -m unittest discover -s tests       # 14 tests
+.venv/bin/python scripts/sweep_fifo.py closed        # fixed concurrency 1/2/4/8/16
+.venv/bin/python scripts/sweep_fifo.py open          # Poisson / burst arrivals
 ```
 
-## Paged Experts model (`PagedLRU`)
+Results are written to `results/`.
 
-Follows SGLang at `3b46a0c`. Each layer keeps its K slots' experts, their last-use step
-stamps, and a step counter (`DeviceResidency` in
-`python/sglang/srt/layers/moe/paged_experts/residency.py`). `PagedExpertsMoEMethod.apply`
-(`method.py`) picks the decision path for each step:
+## Status
 
-- **Device path**: decode CUDA graphs are on (the default) and the step's routed entries
-  `T = tokens * top_k` are at most K. The step runs the `paged_experts_decide` kernel
-  (`python/sglang/kernels/jit/csrc/moe/paged_experts.cuh`). The kernel advances the step
-  counter and stamps every resident expert the step uses. It then walks the missing experts in
-  routed-entry order. Each one takes the slot with the oldest stamp among slots the step does
-  not use, with the lowest slot winning ties.
-- **Host path**: `T > K`, or graphs are off. The step runs `EagerExecutor`, which works in
-  four stages:
-  1. load the state into `LRUPolicy`, with slots ordered by `(stamp, slot)`;
-  2. split the step's distinct experts, resident ones first, into waves of at most K;
-  3. place each wave: resident experts become most recently used, and each missing expert
-     takes the least recently used slot;
-  4. store the order back as strict stamps.
+| Step | |
+|---|---|
+| Paged Experts cache model, matching SGLang's GPU and host decision paths | ✅ |
+| Request arrivals: all at once, Poisson, bursts (subagent fan-out) | ✅ |
+| Bytes per expert copy (DeepSeek-V4-Flash: MXFP4, INT8, FP8, BF16) | ✅ |
+| FIFO baselines: how much does mixing requests cost? | ✅ |
+| Scheduling Oracle: the upper bound on what batching can save | ⏳ next |
+| Expert-aware schedulers: admission vs. sub-batching, routing signatures, wait caps | ⏳ |
+| Real agent arrival timelines ([cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126)) | ⏳ |
 
-There is no bypass: a step with more than K distinct experts evicts experts of its own earlier
-waves. Slots start with experts 0..K-1, as in SGLang, and that initial load is counted apart
-from evaluation. Each page-in is one evaluation transfer in ECB.
+## What is modeled
 
-The two paths break ties differently. Experts last used in the same step tie on the device,
-where the lowest slot is evicted first. On the host they are ordered by the order the step
-marked them. `tests/test_paged_lru.py` covers four things:
+### Paged Experts cache (`src/eab/policies/paged_lru.py`)
 
-- the host path against a copy of SGLang's `LRUPolicy` / `plan_waves`;
-- the device path's tie-breaking and entry order;
-- the path switches;
-- ECB's transfer accounting, which must equal an independent replay of the same schedule.
+The model follows SGLang at commit `3b46a0c`. Every layer has K slots, starting with experts
+0..K-1. SGLang chooses one of two decision paths for each step, and the model does the same:
 
-Not modeled: pre-copy, the disk tier, timing, and CUDA-graph batch padding (padding entries
-route nowhere).
+| Path | When | Rule |
+|---|---|---|
+| GPU kernel (`paged_experts_decide`) | CUDA graphs on (default) and `tokens × top_k ≤ K` | Missing experts are handled in routed order. Each takes the slot with the oldest last-use step that this step does not use; the lowest slot wins ties. |
+| Host (`EagerExecutor`) | Larger steps, or graphs off | The step's experts are split into waves of at most K (resident experts first), and each wave runs LRU. A step with more than K experts evicts its own earlier waves. |
 
-## Arrivals
+Every missing expert is copied into a slot. Paged Experts has no bypass, so each copy counts as
+one host-to-device transfer. The tests check the model against SGLang's own LRU code and check
+that ECB's accounting matches an independent replay.
 
-`ArrivalFIFOScheduler` admits arrived requests first come, first served, up to the batch limit.
-Time is counted in decode steps: one step gives one token to every active request, and idle
-gaps are skipped. With every arrival at 0 it is ECB's `DecodeScheduler` (tested). At an arrival
-rate of `r` requests per step, the offered load is `r * 512` active requests, since a request
-decodes 512 tokens.
+Not modeled: pre-copy, the disk tier, timing, and the copy-compute overlap. The replay counts
+copies; it does not measure throughput.
 
-## Bytes per page-in
+### Arrivals (`src/eab/arrivals.py`)
 
-DeepSeek-V4-Flash routed experts have three projections, 4096 x 2048 each. Two formats are
-reported:
+A FIFO continuous-batching scheduler admits requests as they arrive, up to a batch limit. Time
+is measured in decode steps: each step generates one token for every active request.
 
-- MXFP4 is the official expert format: 13.4 MB per expert. Over 43 layers x 256 experts this
-  gives 137 GiB, the figure in SGLang's Paged Experts docs.
-- INT8 per-channel is the traced W8A8 checkpoint: 24.1 MB per expert. This assumes a float32
-  scale and a float32 offset per output channel.
+### Bytes (`src/eab/expert_bytes.py`)
 
-## FIFO baselines
+A DeepSeek-V4-Flash routed expert is 3 × 4096 × 2048 parameters:
 
-```bash
-.venv/bin/python scripts/sweep_fifo.py closed   # fixed concurrency 1/2/4/8/16
-.venv/bin/python scripts/sweep_fifo.py open     # Poisson / bursts of 4, load 1..16, at most 16 decoding
+- **MXFP4**, the official expert format: 13.4 MB per expert. This matches the 137 GiB expert
+  total in SGLang's docs.
+- **INT8**, the traced W8A8 checkpoint: 24.1 MB per expert.
+
+## Data
+
+The routing traces come from ECB and were recorded on **DeepSeek-V4-Flash-w8a8-mtp** (256
+experts, top-6, routed layers 3–42). The sample has 100 requests; the full set has 4,000. Each
+request has 512 decode tokens, from math, chat, agent, and coding workloads.
+
+Limitations of this data:
+
+- No prefill routes, so prefill-based signatures cannot be evaluated yet.
+- No arrival times, so arrivals are synthetic for now.
+- Requests are grouped by task type in the file. The sweeps shuffle them, because unshuffled
+  FIFO would group similar requests by accident and inflate the baseline.
+
+## Repository layout
+
 ```
-
-Results: [`results/fifo-closed-sample100.md`](results/fifo-closed-sample100.md),
-[`results/fifo-open-sample100.md`](results/fifo-open-sample100.md).
-
-## Data caveats
-
-The ECB traces come from DeepSeek-V4-Flash-w8a8-mtp, routing top-6 of 256 experts on layers
-3-42 (layers 0-2 are hash-routed). They record 512 decode positions per request. They have no
-prefill routes, so prefill signatures cannot be evaluated yet. They also have no arrival times
-and no rejected MTP drafts. In dataset order the requests are grouped by task type, so the
-sweeps shuffle them.
+src/eab/
+  policies/paged_lru.py   Paged Experts cache model (ECB cache policy)
+  arrivals.py             arrival processes + FIFO scheduler
+  expert_bytes.py         bytes per expert copy
+  config.py               ECB run configs
+scripts/sweep_fifo.py     FIFO baseline sweeps
+tests/                    model, scheduler and accounting tests
+results/                  sweep outputs (Markdown + JSON)
+```
 
 ## License
 
-MIT. ECB is used as a dependency and is not vendored.
+MIT. ECB is used as a dependency and is not included in this repository.
