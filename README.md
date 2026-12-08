@@ -107,8 +107,8 @@ with FIFO admission. Sub-batching is compared with decoding the whole pool every
   ~2 steps instead of every step. The best variants also hold a group for 16 steps, which
   stalls requests for up to 33 steps. Decoding a smaller group in round robin costs more than
   decoding the whole pool. Exhaustive group search matches greedy. Scoring by future tokens
-  helps at K=50% but not at K=10%. Most of the time-slicing gain also appears without any
-  expert awareness (round robin with the same hold).
+  helps at K=50% but not at K=10%. At K=10–25%, most of the time-slicing gain also appears
+  without any expert awareness (round robin with the same hold).
 
 None of these Oracles reaches the RFC's 20–30% target on this data. Two things remain
 untested: wider admission windows and arrival-driven (open) workloads. The data also has the
