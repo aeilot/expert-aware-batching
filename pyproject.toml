@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "expert-aware-batching"
+version = "0.0.1"
+description = "Offline replay of expert-aware decode batching for SGLang Paged Experts (sglang#55997, M0)"
+requires-python = ">=3.11"
+dependencies = [
+    # Pinned: results must be reproducible against a fixed replay harness.
+    "expertcache-benchmark @ git+https://github.com/pachi-33/ExpertCacheBenchmark.git@a052e8e",
+    "numpy>=1.26",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
