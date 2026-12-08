@@ -23,6 +23,7 @@ expert copy. Slots start holding experts 0..K-1, as in SGLang.
 
 from collections import OrderedDict
 
+import numpy as np
 from expertcache.api import Action, CachePlan, CachePolicy
 
 
@@ -127,9 +128,13 @@ class PagedLRU(CachePolicy):
         if any(ctx.cache.layer_capacity[l] != self.num_slots for l in ctx.valid_layers):
             raise ValueError("every layer quota must equal num_slots")
         num_experts = 1 + max(e for _, e in ctx.catalog)
+        self.layer_index = {l: i for i, l in enumerate(ctx.valid_layers)}
+        self.mask = np.zeros((len(ctx.valid_layers), (num_experts + 63) // 64), dtype=np.uint64)
         actions = []
         for layer in ctx.valid_layers:
             self.layers[layer] = LayerResidency(num_experts, self.num_slots)
+            for e in range(self.num_slots):
+                self._set(layer, e, True)
             actions.extend(
                 Action("load", (layer, e), reason="initialization") for e in range(self.num_slots)
             )
@@ -151,9 +156,21 @@ class PagedLRU(CachePolicy):
         self.max_distinct = max(self.max_distinct, len(distinct))
         actions = []
         for victim, expert in swaps:
+            self._set(routes.layer_id, victim, False)
+            self._set(routes.layer_id, expert, True)
             actions.append(Action("evict", (routes.layer_id, victim), reason="lru"))
             actions.append(Action("load", (routes.layer_id, expert), reason="demand"))
         return CachePlan(tuple(actions))
+
+    def _set(self, layer, expert, on):
+        word, bit = divmod(expert, 64)
+        b = np.uint64(1) << np.uint64(bit)
+        i = self.layer_index[layer]
+        self.mask[i, word] = (self.mask[i, word] | b) if on else (self.mask[i, word] & ~b)
+
+    def resident_mask(self):
+        """Resident experts as bitmasks, ``[valid layer, 64-expert word]`` (live view)."""
+        return self.mask
 
     def state_dict(self):
         return {
