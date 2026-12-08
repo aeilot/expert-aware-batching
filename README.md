@@ -61,6 +61,31 @@ Results are written to `results/`.
 | Expert-aware schedulers: admission vs. sub-batching, routing signatures, wait caps | ⏳ |
 | Real agent arrival timelines ([cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126)) | ⏳ |
 
+## Results so far
+
+FIFO baselines on the 100-request sample. Full tables:
+[closed](results/fifo-closed-sample100.md) and [open](results/fifo-open-sample100.md).
+
+**Mixing concurrent requests is expensive.** At fixed concurrency (all requests ready, FIFO),
+expert page-ins per output token grow as follows, relative to one request at a time:
+
+| K / E | 2 requests | 4 requests | 8 requests | 16 requests |
+|---|---:|---:|---:|---:|
+| 10% (K=26) | +21% | +40% | +62% | +53% |
+| 25% (K=64) | +33% | +64% | +88% | +104% |
+| 50% (K=128) | +37% | +88% | +133% | +161% |
+
+At K=25% and 16 requests, this is 1.16 GiB of MXFP4 expert copies per output token (570 MiB for
+a single request). At K=10%, going from 8 to 16 requests lowers the cost slightly: almost every
+step then needs several waves and reloads most experts anyway, so more requests share each copy.
+
+**There is room to choose.** With Poisson or burst arrivals at an offered load of 16 and at most
+16 requests decoding, 35–49% of decode steps have more requests ready than can run. Those are
+the steps where a batching policy can choose which requests to run.
+
+The gap to a single request is not all recoverable: running one request at a time costs
+throughput. A scheduling Oracle comes next to bound what regrouping can save.
+
 ## What is modeled
 
 ### Paged Experts cache (`src/eab/policies/paged_lru.py`)
