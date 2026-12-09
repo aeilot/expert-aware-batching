@@ -152,8 +152,9 @@ See [cache](results/cache-belady-sample100.md).
 | 25% | −51% | −46% | −36% | −13% | −14% / −16% |
 | 50% | −57% | −59% | −57% | −49% | −23% / −28% |
 
-Except when the slots thrash (K=10% with many requests), better victim choice saves 2–4× more
-than the best admission Oracle, with no fairness cost. A deployable policy will capture only
+At K=25–50%, better victim choice saves 2–3× more than the best admission Oracle, with no
+fairness cost. At K=10% the two are comparable, and with 16 requests the slots thrash and
+neither helps much. A deployable policy will capture only
 part of the Belady gap; frequency-based or router-predicted replacement is the next thing to
 measure.
 
