@@ -218,8 +218,8 @@ recover up to about a quarter of the gap to Belady. Long half-lives keep stale e
 much worse at large K.
 
 "Admit on the second miss" only helps at batch 16 with small K (−2.5%), and hurts elsewhere.
-Belady with bypass shows bypass is worth a lot at batch 16 (−12% to −33%), but this filter
-does not capture it.
+Bypass is clearly worth something at batch 16 with K=10–25%: Belady saves 12–33% with bypass,
+against 6–12% without. This filter does not capture that.
 
 At batch 16 with K=10–25%, most steps run in several waves and every policy lands within a few
 percent. There, the LRU variant that differs only in tie-breaking already moves the result by
