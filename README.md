@@ -42,7 +42,7 @@ python -m venv .venv
   --revision e57d183b4bf9f0b6bc083c7cf804843b4a7d60a0 \
   --include "router_results_sample100/**" --local-dir dataset
 
-.venv/bin/python -m unittest discover -s tests       # 14 tests
+.venv/bin/python -m unittest discover -s tests       # 39 tests
 .venv/bin/python scripts/sweep_fifo.py closed        # fixed concurrency 1/2/4/8/16
 .venv/bin/python scripts/sweep_fifo.py open          # Poisson / burst arrivals
 ```
@@ -60,6 +60,8 @@ Results are written to `results/`.
 | Scheduling Oracles: admission and sub-batching, with horizon, time slicing and exhaustive search | ✅ |
 | Cache-side reference: Belady replacement under Paged Experts' constraints | ✅ |
 | Deployable replacement: pinned hot experts and Diff-MoE inside K slots, Belady with bypass | ✅ |
+| Fast replay (`src/eab/fastsim.py`, identical to ECB) and kernel-friendly candidate policies | ✅ |
+| Where the Belady gap comes from, by batch size | ✅ |
 | Deployable expert-aware schedulers (decode-history signatures, no future routes) | ⏳ |
 | Real agent arrival timelines ([cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126)) | ⏳ |
 
@@ -182,6 +184,46 @@ plausible reasons:
 
 Diff-MoE's parameters were tuned for its own setting, so a re-tuned version may do better. The
 gap between LRU and Belady remains open.
+
+**Where the Belady gap comes from.** Every page-in is classified by how the expert was last
+used. See [gap breakdown](results/gap-breakdown-sample100.md) (`scripts/gap_breakdown_batched.py`).
+Belady's savings are always reuse just beyond what LRU can hold, and that horizon shrinks as the
+batch grows:
+
+| batch | K=10% | K=25% | K=50% |
+|---|---|---|---|
+| 1 | same request, 5–16 steps later (76%) | 17–64 steps later (79%) | >64 steps later (56%), other requests (43%) |
+| 4 | same request, 1–4 steps later (65%), other requests (34%) | 5–16 steps later (53%), other requests (46%) | other requests (52%), 17–64 steps later (40%) |
+| 16 | same request, 1–4 steps later (58%), other requests (42%) | 1–4 steps later (62%), other requests (38%) | other requests (71%) |
+
+Bypass adds the most where the batch is large and K small. At batch 4 and K=10%, Belady saves
+13% without bypass and 32% with it.
+
+**Candidate policies for `paged_experts_decide`.** Each keeps one priority value per slot, so it
+fits the kernel, and a missing expert takes the lowest-priority slot the step does not use. See
+[candidates](results/candidates-sample100.md) (`scripts/sweep_candidates.py`, on the fast replay).
+The bar is to be no worse than LRU in any of the nine (K, batch) cells:
+
+| policy | change vs LRU across the 9 cells | mean | worst cell |
+|---|---|---:|---:|
+| decayed LFU, half-life 16 steps | −0.2% to −11.2% | −5.2% | −0.2% |
+| decayed LFU, half-life 8 steps | −0.2% to −12.0% | −4.7% | −0.2% |
+| SLRU, 80% protected | −0.2% to −6.2% | −3.6% | −0.2% |
+| decayed LFU, half-life ≥ 64 steps; plain LFU | | | up to +163% |
+| new experts enter cold (LIP) | | | up to +53% |
+| bypass the first miss, admit the second (window 16–256) | | | up to +41% |
+
+Short half-lives (8–16 steps) and SLRU are never worse than LRU. They save up to 12% and
+recover up to about a quarter of the gap to Belady. Long half-lives keep stale experts and are
+much worse at large K.
+
+"Admit on the second miss" only helps at batch 16 with small K (−2.5%), and hurts elsewhere.
+Belady with bypass shows bypass is worth a lot at batch 16 (−12% to −33%), but this filter
+does not capture it.
+
+At batch 16 with K=10–25%, most steps run in several waves and every policy lands within a few
+percent. There, the LRU variant that differs only in tie-breaking already moves the result by
+2% at K=25%. The deployable policies remain far from Belady.
 
 The data has the limitations listed under [Data](#data): 100 requests, decode only, LRU
 residency.
