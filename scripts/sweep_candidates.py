@@ -34,6 +34,9 @@ CANDIDATES = {
     "lru_2nd": ("scored", {"kind": "lru", "admit": "second", "window": INF}),
     "lfu_h32_2nd_w64": ("scored", {"kind": "lfu", "half_life": 32, "admit": "second", "window": 64}),
     "lfu_h128_2nd_w256": ("scored", {"kind": "lfu", "half_life": 128, "admit": "second", "window": 256}),
+    # adaptive decay: half-life in units of K distinct uses (u) or K page-ins (m)
+    **{f"lfu_u{a}": ("scored", {"kind": "lfu", "half_life": a, "clock": "usage"}) for a in (0.5, 1, 2, 3, 4, 6, 8)},
+    **{f"lfu_m{a}": ("scored", {"kind": "lfu", "half_life": a, "clock": "miss"}) for a in (0.25, 0.5, 1, 2, 4, 8)},
 }
 BYPASS = {l for l, (_, p) in CANDIDATES.items() if p.get("admit") == "second"} | {"belady_bypass"}
 
@@ -91,6 +94,8 @@ def report(done, slots, batches, labels, out):
               "priority, a tie-breaking check against lru.",
               "- lru_cold: new experts enter at the lowest priority (kept only if reused). slru_pP: segmented LRU "
               "with P% protected.",
+              "- lfu_uA / lfu_mA: decayed LFU whose clock advances by the step's distinct experts / K (u) or "
+              "page-ins / K (m); A is the half-life in those units.",
               "- *_2nd_wW: bypass an expert's first miss within W steps, admit it on the second. Bypassed experts "
               "still count as page-ins.", ""]
     out.write_text("\n".join(lines))

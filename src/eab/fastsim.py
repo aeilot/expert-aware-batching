@@ -43,14 +43,25 @@ class Workload:
         return int(sum(len(r) for r, _ in self.steps))
 
 
-def load_workload(dataset_path, batch, *, seed=0, offset=20, max_requests=None, max_tokens=None):
+def load_workload(dataset_path, batch, *, seed=0, offset=20, max_requests=None, max_tokens=None, task=None,
+                  layer_stride=1, exclude=()):
+    """Shuffled (seed) requests, optionally of one ``task`` type, from ``offset`` on, at most
+    ``max_requests``; every ``layer_stride``-th routed layer (replacement is per layer)."""
     ds = Dataset(dataset_path)
-    cfg = SchedulerConfig(order="shuffled", seed=seed, request_offset=offset, max_requests=max_requests,
-                          batch_size=batch, max_tokens=max_tokens)
-    reqs = select_requests(ds, cfg)
+    cfg = SchedulerConfig(order="shuffled", seed=seed, batch_size=batch, max_tokens=max_tokens)
+    reqs = list(select_requests(ds, cfg))
+    if task is not None:
+        reqs = [r for r in reqs if r.metadata.get("task_type") == task]
+    if exclude:
+        exclude = set(exclude)
+        reqs = [r for r in reqs if r.request_id not in exclude]
+    reqs = reqs[offset:]
+    if max_requests:
+        reqs = reqs[:max_requests]
     index = {r.request_id: i for i, r in enumerate(reqs)}
     t_max = max_tokens or max(r.token_count for r in reqs)
-    routes = np.stack([np.asarray(ds.arrays[r.request_id])[:t_max][:, list(ds.spec.valid_layers), :] for r in reqs])
+    layers = list(ds.spec.valid_layers)[::layer_stride]
+    routes = np.stack([np.asarray(ds.arrays[r.request_id])[:t_max][:, layers, :] for r in reqs])
     steps = []
     for s in ArrivalFIFOScheduler(all_at_once(len(reqs))).steps(reqs, cfg):
         rows = s.step.rows
@@ -66,9 +77,11 @@ class ScoredLayer:
 
     ``kind``:
       - ``lru``: priority = last-use step.
-      - ``lfu``: priority = decayed use count, half-life ``half_life`` steps (inf: plain LFU).
-        Kept in log form, log2(count) + step / half_life, so no per-step decay pass is needed.
-        Each step that uses an expert adds 1 (distinct experts, not routed entries).
+      - ``lfu``: priority = decayed use count with a half-life of ``half_life`` clock units (inf:
+        plain LFU). Kept in log form, log2(count) + t / half_life, so no per-step decay pass is
+        needed. Each step that uses an expert adds 1 (distinct experts, not routed entries).
+        ``clock``: ``step`` (t = step index), ``usage`` (t grows by the step's distinct experts / K)
+        or ``miss`` (t grows by the step's page-ins / K, i.e. cache turnovers).
       - ``slru``: segmented LRU; ``protected`` share of K holds experts hit again since entering.
     ``admit``:
       - ``always``: every missing expert takes a slot.
@@ -79,8 +92,11 @@ class ScoredLayer:
     """
 
     def __init__(self, num_experts, k, kind="lru", half_life=math.inf, protected=0.8, admit="always",
-                 window=math.inf):
-        self.k, self.kind, self.admit = k, kind, admit
+                 window=math.inf, clock="step"):
+        if clock not in ("step", "usage", "miss"):
+            raise ValueError(clock)
+        self.k, self.kind, self.admit, self.clock = k, kind, admit, clock
+        self.t = 0.0  # decay clock for lfu (see ``step``)
         self.half_life, self.window = half_life, window
         self.slot_expert = np.arange(k, dtype=np.int64)
         self.expert_slot = np.full(num_experts, -1, dtype=np.int64)
@@ -95,8 +111,9 @@ class ScoredLayer:
         if self.prio[s] == -math.inf and self.kind == "lfu" and not math.isfinite(self.half_life):
             self.prio[s] = 0.0  # cold-inserted under plain LFU: count from zero
         if self.kind == "lfu" and math.isfinite(self.half_life):
-            cur = 2.0 ** (self.prio[s] - now / self.half_life)
-            self.prio[s] = math.log2(cur + 1.0) + now / self.half_life
+            t = self.t
+            cur = 2.0 ** (self.prio[s] - t / self.half_life)
+            self.prio[s] = math.log2(cur + 1.0) + t / self.half_life
         elif self.kind == "lfu":
             self.prio[s] += 1.0
         else:
@@ -110,7 +127,7 @@ class ScoredLayer:
 
     def _insert_prio(self, now):
         if self.kind == "lfu":
-            return math.log2(1.0) + now / self.half_life if math.isfinite(self.half_life) else 1.0
+            return self.t / self.half_life if math.isfinite(self.half_life) else 1.0
         return now
 
     def _victim(self, busy):
@@ -128,6 +145,12 @@ class ScoredLayer:
     def step(self, now, entries):
         """``entries``: routed expert ids in entry order. Returns (page-ins, waves)."""
         distinct = list(dict.fromkeys(entries))
+        # Decay clock: ``step`` counts steps; ``usage`` advances by the step's distinct experts / K;
+        # ``miss`` advances by the previous steps' page-ins / K (cache turnovers).
+        if self.clock == "step":
+            self.t = float(now)
+        elif self.clock == "usage":
+            self.t += len(distinct) / self.k
         if len(distinct) <= self.k:
             waves = [distinct]
         else:  # host path: resident first, ascending id, waves of K
@@ -164,6 +187,8 @@ class ScoredLayer:
                     self.prio[v] = -math.inf  # next victim unless used again
                 else:
                     self.prio[v] = self._insert_prio(now)
+        if self.clock == "miss":
+            self.t += loads / self.k
         return loads, len(waves)
 
 
