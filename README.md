@@ -58,6 +58,7 @@ Results are written to `results/`.
 | Bytes per expert copy (DeepSeek-V4-Flash: MXFP4, INT8, FP8, BF16) | ✅ |
 | FIFO baselines: how much does mixing requests cost? | ✅ |
 | Scheduling Oracles: admission and sub-batching, with horizon, time slicing and exhaustive search | ✅ |
+| Cache-side reference: Belady replacement under Paged Experts' constraints | ✅ |
 | Deployable expert-aware schedulers (decode-history signatures, no future routes) | ⏳ |
 | Real agent arrival timelines ([cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126)) | ⏳ |
 
@@ -136,9 +137,25 @@ With arrivals (offered load 16), the result depends on queueing:
 **Why regrouping has little to work with.** A request reuses about half of its own recent
 experts, but another request's window covers only 24% of them (31% for the same task, 16% by
 chance). Four requests chosen by task use as many experts as four chosen at random (0.73 vs
-0.72 of four separate requests). Most of the overlap is the hot experts that every request
-uses, and no grouping can exploit those. See [overlap](results/overlap-sample100.md)
+0.72 of four separate requests). Most of the overlap is likely the hot experts that every
+request uses, which no grouping can exploit (inferred, not measured directly). See [overlap](results/overlap-sample100.md)
 (`scripts/overlap.py`).
+
+**The cache side has more room than scheduling.** Under the same FIFO schedule and the same
+Paged Experts constraints (K slots per layer, waves, no bypass), the table below compares
+clairvoyant replacement (Belady) with LRU. Like the scheduling Oracles, Belady sees the future.
+See [cache](results/cache-belady-sample100.md).
+
+| K / E | batch 1 | 4 | 8 | 16 | best scheduling Oracle (batch 4 / 8) |
+|---|---:|---:|---:|---:|---:|
+| 10% | −40% | −14% | −16% | −6% | −10% / −11% |
+| 25% | −51% | −46% | −36% | −13% | −14% / −16% |
+| 50% | −57% | −59% | −57% | −49% | −23% / −28% |
+
+Except when the slots thrash (K=10% with many requests), better victim choice saves 2–4× more
+than the best admission Oracle, with no fairness cost. A deployable policy will capture only
+part of the Belady gap; frequency-based or router-predicted replacement is the next thing to
+measure.
 
 The data has the limitations listed under [Data](#data): 100 requests, decode only, LRU
 residency.

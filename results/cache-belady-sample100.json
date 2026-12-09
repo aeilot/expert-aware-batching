@@ -1,0 +1,88 @@
+{
+  "rows": [
+    {
+      "k": 26,
+      "batch": 1,
+      "seed": 0,
+      "hit_rate_mean": 0.7660138346354166,
+      "page_ins_per_token": 56.1566796875
+    },
+    {
+      "k": 64,
+      "batch": 1,
+      "seed": 0,
+      "hit_rate_mean": 0.9084729817708334,
+      "page_ins_per_token": 21.966484375
+    },
+    {
+      "k": 128,
+      "batch": 1,
+      "seed": 0,
+      "hit_rate_mean": 0.974036865234375,
+      "page_ins_per_token": 6.23115234375
+    },
+    {
+      "k": 26,
+      "batch": 4,
+      "seed": 0,
+      "hit_rate_mean": 0.5199795735677083,
+      "page_ins_per_token": 110.954453125
+    },
+    {
+      "k": 64,
+      "batch": 4,
+      "seed": 0,
+      "hit_rate_mean": 0.83445068359375,
+      "page_ins_per_token": 38.97052734375
+    },
+    {
+      "k": 128,
+      "batch": 4,
+      "seed": 0,
+      "hit_rate_mean": 0.9547669270833333,
+      "page_ins_per_token": 10.7237109375
+    },
+    {
+      "k": 26,
+      "batch": 8,
+      "seed": 0,
+      "hit_rate_mean": 0.41855240885416667,
+      "page_ins_per_token": 125.87255859375
+    },
+    {
+      "k": 64,
+      "batch": 8,
+      "seed": 0,
+      "hit_rate_mean": 0.7642632649739584,
+      "page_ins_per_token": 53.5771484375
+    },
+    {
+      "k": 128,
+      "batch": 8,
+      "seed": 0,
+      "hit_rate_mean": 0.93844677734375,
+      "page_ins_per_token": 14.3270703125
+    },
+    {
+      "k": 26,
+      "batch": 16,
+      "seed": 0,
+      "hit_rate_mean": 0.2614170735677083,
+      "page_ins_per_token": 133.9503515625
+    },
+    {
+      "k": 64,
+      "batch": 16,
+      "seed": 0,
+      "hit_rate_mean": 0.6151507975260416,
+      "page_ins_per_token": 79.0165625
+    },
+    {
+      "k": 128,
+      "batch": 16,
+      "seed": 0,
+      "hit_rate_mean": 0.9146140950520834,
+      "page_ins_per_token": 18.9758984375
+    }
+  ]
+}

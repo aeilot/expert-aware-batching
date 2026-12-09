@@ -15,6 +15,8 @@ def paged_config(
     max_tokens: int | None = None,
     order: str = "shuffled",
     seed: int = 0,
+    policy: str = "eab.policies:PagedLRU",
+    visibility: str = "causal",
 ) -> RunConfig:
     """K slots per valid layer, fixed per-layer quotas, PagedLRU policy."""
     dataset = str(Path(dataset).resolve())
@@ -28,7 +30,8 @@ def paged_config(
                 "allocation": "fixed_per_layer",
                 "layer_capacity_units": {l: num_slots for l in valid_layers},
             },
-            "policy": {"name": "eab.policies:PagedLRU", "params": {"num_slots": num_slots}},
+            "policy": {"name": policy, "params": {"num_slots": num_slots}},
+            "visibility": visibility,
             "scheduler": {
                 "batch_size": batch_size,
                 "order": order,
