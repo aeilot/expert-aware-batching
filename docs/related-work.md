@@ -60,6 +60,12 @@ on an H200, with 2%, 5% and 10% of experts cached.
 - any split of intra- versus inter-request reuse;
 - any modern top-k > 1 model.
 
+**Run in our replay.** With the paper's parameters, inside Paged Experts' K slots per layer on
+DeepSeek-V4-Flash, it helps only at batch 16 (−4% to −7% versus LRU). At batch 1 and 4 with
+K/E ≥ 25% it is much worse, by up to +196%. Its score keeps idle experts for only a few steps,
+and the hot experts here are far less concentrated: the top 6 of 256 take 13% of activations.
+See [`results/policies-sample100.md`](../results/policies-sample100.md).
+
 **Relation to us.** It covers finding 1. It also establishes that a deployable replacement policy
 for batched inference can beat LRU by a wide margin, the practical side of finding 4. Findings 2
 and 3 are not in it. Finding 3 explains why its signals (global hotness, temporal locality)

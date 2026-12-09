@@ -59,6 +59,7 @@ Results are written to `results/`.
 | FIFO baselines: how much does mixing requests cost? | ✅ |
 | Scheduling Oracles: admission and sub-batching, with horizon, time slicing and exhaustive search | ✅ |
 | Cache-side reference: Belady replacement under Paged Experts' constraints | ✅ |
+| Deployable replacement: pinned hot experts and Diff-MoE inside K slots, Belady with bypass | ✅ |
 | Deployable expert-aware schedulers (decode-history signatures, no future routes) | ⏳ |
 | Real agent arrival timelines ([cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126)) | ⏳ |
 
@@ -157,6 +158,30 @@ fairness cost. At K=10% the two are comparable, and with 16 requests the slots t
 neither helps much. A deployable policy will capture only
 part of the Belady gap; frequency-based or router-predicted replacement is the next thing to
 measure.
+
+**Deployable replacement does not close the gap yet.** Diff-MoE (SC '25) is the closest
+published policy for batched inference: it pins hot experts, ranks the rest by a priority
+score, and bypasses cold experts. We ran it with the paper's parameters inside the same K slots
+per layer, on 80 requests, using 20 held-out requests to profile hot experts. See
+[policies](results/policies-sample100.md).
+
+| K / E | batch | pin hot + LRU | Diff-MoE | Belady (no bypass / bypass) |
+|---|---:|---:|---:|---:|
+| 10% | 1 / 4 / 16 | +8% / +6% / −3% | +7% / −0% / −6% | −40% / −14% / −6% · −42% / −32% / −13% |
+| 25% | 1 / 4 / 16 | +13% / +4% / +1% | +68% / +0% / −4% | −51% / −46% / −12% · −51% / −49% / −33% |
+| 50% | 1 / 4 / 16 | +11% / +5% / +0% | +196% / +53% / −7% | −57% / −59% / −49% · −57% / −60% / −53% |
+
+Diff-MoE helps only at batch 16, by 4–7%, and is much worse than LRU at batch 1. Two
+plausible reasons:
+
+- Its score keeps an idle expert hot for only 1–3 steps. LRU over K = 64–128 slots keeps
+  experts far longer.
+- DeepSeek-V4-Flash's hot experts are far less concentrated than Switch's. The top 6 of 256
+  experts take 13% of activations here, against 33–83% for the top 6 of 128 in Switch (as
+  reported by Diff-MoE). Pinning them therefore helps little.
+
+Diff-MoE's parameters were tuned for its own setting, so a re-tuned version may do better. The
+gap between LRU and Belady remains open.
 
 The data has the limitations listed under [Data](#data): 100 requests, decode only, LRU
 residency.
