@@ -133,6 +133,13 @@ With arrivals (offered load 16), the result depends on queueing:
   saves 3–10% with a window of 8 and 6–18% with a window of 32. Its tail queue wait is up to
   about 2× FIFO's.
 
+**Why regrouping has little to work with.** A request reuses about half of its own recent
+experts, but another request's window covers only 24% of them (31% for the same task, 16% by
+chance). Four requests chosen by task use as many experts as four chosen at random (0.73 vs
+0.72 of four separate requests). Most of the overlap is the hot experts that every request
+uses, and no grouping can exploit those. See [overlap](results/overlap-sample100.md)
+(`scripts/overlap.py`).
+
 The data has the limitations listed under [Data](#data): 100 requests, decode only, LRU
 residency.
 
