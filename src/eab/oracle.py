@@ -174,25 +174,41 @@ class SubBatchScheduler:
 
 
 class AdmissionScheduler:
-    def __init__(self, masks, policy, *, batch, mode, window=None, horizon=None):
+    """``arrivals[i]``: arrival step of the i-th request (default: all at 0). Only arrived
+    requests wait; with nothing running and nothing arrived, time skips to the next arrival.
+    ``window`` counts the oldest arrived waiting requests; ``None`` with the oracle means all."""
+
+    def __init__(self, masks, policy, *, batch, mode, window=None, horizon=None, arrivals=None):
         if mode not in ("fifo", "oracle"):
             raise ValueError(mode)
-        if mode == "oracle" and (not window or not horizon):
-            raise ValueError("oracle needs window and horizon")
+        if mode == "oracle" and not horizon:
+            raise ValueError("oracle needs a horizon")
         self.masks, self.policy = masks, policy
         self.batch, self.mode, self.window, self.horizon = batch, mode, window, horizon
-        self.waits, self.batch_sizes, self.displaced = [], [], 0
+        self.arrivals = arrivals
+        self.waits, self.batch_sizes, self.displaced, self.waiting_steps = [], [], 0, 0
 
     def _future(self, request_id, t):
         m = self.masks.get(request_id)
         return np.bitwise_or.reduce(m[t : t + self.horizon], axis=0)
 
     def steps(self, requests, config, start_step=0):
-        queue, active = list(requests), []
+        arrivals = list(self.arrivals) if self.arrivals is not None else [0.0] * len(requests)
+        if len(arrivals) < len(requests):
+            raise ValueError("fewer arrivals than requests")
         index = {r.request_id: i for i, r in enumerate(requests)}
-        self.waits, self.batch_sizes, self.displaced = [], [], 0
-        step_id, now = start_step, 0
-        while queue or active:
+        pending = sorted(range(len(requests)), key=lambda i: (arrivals[i], i))
+        rank = {requests[i].request_id: n for n, i in enumerate(pending)}  # FIFO position
+        queue, active, cursor = [], [], 0
+        self.overtaken = []
+        self.waits, self.batch_sizes, self.displaced, self.waiting_steps = [], [], 0, 0
+        step_id, clock = start_step, 0.0
+        while cursor < len(pending) or queue or active:
+            if not active and not queue and arrivals[pending[cursor]] > clock:
+                clock = arrivals[pending[cursor]]  # idle until the next arrival
+            while cursor < len(pending) and arrivals[pending[cursor]] <= clock:
+                queue.append(requests[pending[cursor]])
+                cursor += 1
             started = []
             if len(active) < self.batch and queue:
                 if self.mode == "oracle":
@@ -203,14 +219,18 @@ class AdmissionScheduler:
                     if self.mode == "fifo":
                         i = 0
                     else:
-                        cand = np.stack([self._future(r.request_id, 0) for r in queue[: self.window]])
+                        window = queue if self.window is None else queue[: self.window]
+                        cand = np.stack([self._future(r.request_id, 0) for r in window])
                         i = int(np.argmin(misses(cand, covered)))
                         covered |= cand[i]
                     self.displaced += i > 0
                     r = queue.pop(i)
                     active.append({"req": r, "t": 0})
                     started.append(r)
-                    self.waits.append(now)
+                    self.waits.append(clock - arrivals[index[r.request_id]])
+                    # Admitted later than its FIFO position by this many admissions.
+                    self.overtaken.append(len(self.waits) - 1 - rank[r.request_id])
+            self.waiting_steps += bool(queue)
             step = Step(step_id, tuple(StepRow(a["req"].request_id, a["t"], index[a["req"].request_id]) for a in active))
             finished = tuple(a["req"] for a in active if a["t"] + 1 == _limit(a["req"], config))
             yield ScheduledStep(step, tuple(started), finished)
@@ -218,7 +238,7 @@ class AdmissionScheduler:
             done = {r.request_id for r in finished}
             active = [{**a, "t": a["t"] + 1} for a in active if a["req"].request_id not in done]
             step_id += 1
-            now += 1
+            clock += 1
 
     def summary(self):
         n = len(self.batch_sizes)
@@ -229,6 +249,8 @@ class AdmissionScheduler:
             "admission_wait_p95": _pct(self.waits, 0.95),
             "admission_wait_max": float(max(self.waits, default=0)),
             "admitted_out_of_order": self.displaced,
+            "steps_with_waiting": self.waiting_steps / n if n else 0.0,
+            "overtaken_max": float(max(getattr(self, "overtaken", []), default=0)),
             # Every running request decodes every step.
             "token_gap_mean": 1.0 if n else 0.0,
             "token_gap_p99": 1.0 if n else 0.0,

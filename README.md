@@ -110,9 +110,31 @@ with FIFO admission. Sub-batching is compared with decoding the whole pool every
   helps at K=50% but not at K=10%. At K=10–25%, most of the time-slicing gain also appears
   without any expert awareness (round robin with the same hold).
 
-None of these Oracles reaches the RFC's 20–30% target on this data. Two things remain
-untested: wider admission windows and arrival-driven (open) workloads. The data also has the
-limitations listed under [Data](#data): 100 requests, decode only, LRU residency.
+**Wider admission windows help, at a fairness cost.** Full tables:
+[window](results/admission-window-sample100.md) and [open](results/admission-open-sample100.md).
+With all requests ready at the start, the table shows the admission Oracle against FIFO as it
+may look further down the queue:
+
+| K / E | window = batch | 16 | 32 | all waiting |
+|---|---:|---:|---:|---:|
+| 10% (batch 4 / 8) | −3% / −4% | −6% / −6% | −8% / −8% | −10% / −11% |
+| 25% (batch 4 / 8) | −5% / −6% | −9% / −9% | −12% / −12% | −14% / −16% |
+| 50% (batch 4 / 8) | −9% / −12% | −15% / −18% | −22% / −22% | −23% / −28% |
+
+Only at K=50%, and only with windows of 32 or more, does the Oracle reach the RFC's 20–30%
+target. Even then it reorders almost every admission, and some requests are passed by 75–90
+others.
+
+With arrivals (offered load 16), the result depends on queueing:
+
+- **At most 16 decoding.** Requests rarely queue (13–35% of steps), so there is little to
+  choose from: savings are 0–1%.
+- **At most 8 decoding.** The system is overloaded and almost always has a queue. The Oracle
+  saves 3–10% with a window of 8 and 6–18% with a window of 32. Its tail queue wait is up to
+  about 2× FIFO's.
+
+The data has the limitations listed under [Data](#data): 100 requests, decode only, LRU
+residency.
 
 ## What is modeled
 

@@ -129,6 +129,31 @@ class Admission(unittest.TestCase):
         ref = schedule(ArrivalFIFOScheduler(all_at_once(7)), requests, config)
         self.assertEqual(ours, ref)
 
+    def test_fifo_with_arrivals_is_arrival_fifo(self):
+        requests, config = reqs([f"r{i}" for i in range(6)], 3), SchedulerConfig(batch_size=2)
+        masks = FakeMasks({r.request_id: [[0]] * 3 for r in requests})
+        arrivals = [0, 0.5, 1, 9, 9, 20]
+        s = AdmissionScheduler(masks, fake_policy(), batch=2, mode="fifo", arrivals=arrivals)
+        ours = schedule(s, requests, config)
+        ref_s = ArrivalFIFOScheduler(arrivals)
+        self.assertEqual(ours, schedule(ref_s, requests, config))
+        ref = ref_s.stats
+        self.assertEqual(sorted(s.waits), sorted(ref.admitted[r] - ref.arrival[r] for r in ref.admitted))
+
+    def test_oracle_window_none_considers_every_arrived_request(self):
+        # d (last in line) matches the running request; only an unbounded window reaches it.
+        routes = {"a": [[1]] * 4, "b": [[7]] * 4, "c": [[8]] * 4, "d": [[1]] * 4}
+        requests, config = reqs("abcd", 4), SchedulerConfig(batch_size=2)
+        picks = {}
+        for window in (2, None):
+            s = AdmissionScheduler(FakeMasks(routes), fake_policy(), batch=2, mode="oracle",
+                                   window=window, horizon=2)
+            steps = schedule(s, requests, config)
+            picks[window] = {rid for rid, _ in steps[0]}
+            check_progress(self, steps, requests, config)
+        self.assertEqual(picks[None], {"a", "d"})
+        self.assertNotIn("d", picks[2])
+
     def test_oracle_admits_the_most_similar_request(self):
         routes = {"a": [[1]] * 4, "b": [[7]] * 4, "c": [[1]] * 4, "d": [[7]] * 4}
         requests, config = reqs("abcd", 4), SchedulerConfig(batch_size=2)
