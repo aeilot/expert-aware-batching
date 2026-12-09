@@ -60,13 +60,14 @@ def run_one(job):
     }[name]
     config = paged_config(job["dataset"], k, batch_size=job["batch"], seed=job["seed"],
                           max_tokens=job["max_tokens"], policy=spec[0], visibility=spec[2])
+    params = {**spec[1], **job.get("params", {})}
     config = config.model_copy(update={
-        "policy": config.policy.model_copy(update={"params": spec[1]}),
+        "policy": config.policy.model_copy(update={"params": params}),
         "scheduler": config.scheduler.model_copy(update={"request_offset": job["offset"],
                                                          "max_requests": job["max_requests"]}),
     })
     n = job["n_eval"]
-    run_dir = Path(job["output"]) / f"k{k}-bs{job['batch']}-{name}"
+    run_dir = Path(job["output"]) / f"k{k}-bs{job['batch']}-{job.get('label', name)}"
     if run_dir.exists():
         shutil.rmtree(run_dir)
     Benchmark(config, scheduler=ArrivalFIFOScheduler(all_at_once(n))).run(run_dir)
@@ -74,10 +75,11 @@ def run_one(job):
     manifest = json.loads((run_dir / "manifest.json").read_text())
     shutil.rmtree(run_dir / "detail")
     ids = [r["request_id"] for r in manifest["requests"]["evaluation"]]
-    if set(ids) & set(job["profile_ids"]):
+    if job.get("held_out", True) and set(ids) & set(job["profile_ids"]):
         raise RuntimeError("profile and evaluation requests overlap")
     tokens = summary["hit_rate"]["count"] // len(manifest["dataset"]["valid_layers"])
-    return {"k": k, "batch": job["batch"], "policy": name, "requests": len(ids),
+    return {"k": k, "batch": job["batch"], "policy": name, "label": job.get("label", name),
+            "params": job.get("params", {}), "requests": len(ids),
             "hit_rate_mean": summary["hit_rate"]["mean"],
             "page_ins_per_token": summary["transfer"]["phases"]["evaluation"]["load_count"] / tokens,
             "metadata": manifest["policy_metadata"]}
