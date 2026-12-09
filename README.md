@@ -161,6 +161,13 @@ measure.
 The data has the limitations listed under [Data](#data): 100 requests, decode only, LRU
 residency.
 
+## Related work
+
+[`docs/related-work.md`](docs/related-work.md) reviews the closest papers: Diff-MoE (SC '25),
+expert eviction for MoE offloading (arXiv 2611.15842), kernel-managed expert tiering
+(arXiv 2608.12103), CECAR, and others. It also maps out which of our findings are already
+established and which appear new.
+
 ## What is modeled
 
 ### Paged Experts cache (`src/eab/policies/paged_lru.py`)
