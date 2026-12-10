@@ -1,5 +1,7 @@
 # expert-aware-batching
 
+English | [简体中文](README.zh-CN.md)
+
 **How many expert copies could smarter decode batching save in SGLang Paged Experts? Little.
 The cache's replacement policy matters more.**
 
