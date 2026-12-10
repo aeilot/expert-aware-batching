@@ -82,6 +82,72 @@ It runs on CPU in minutes, with no GPU and no model. It is built on
 harness used here as a pinned dependency. This repository adds the pieces specific to Paged
 Experts and batching as ECB plugins.
 
+## Concepts
+
+**Page-ins per output token.** One page-in is one expert copied from host memory to a GPU slot.
+The metric adds up every page-in of a replay over all routed layers, and divides by the number of
+tokens generated. Multiplied by the size of one expert (13.4 MB in MXFP4), it gives bytes per
+token. It is per token, not per step: a step that decodes 16 requests produces 16 tokens.
+
+**Fixed concurrency vs. arrivals.**
+- **Fixed concurrency:** every request is queued at the start, and exactly N decode together.
+  When one finishes, the next in line takes its place.
+- **Arrivals:** requests come over time, either one by one (Poisson) or four at once (bursts,
+  like a subagent fan-out).
+  - **Offered load** is the number of requests that would be active on average without a limit.
+    Load 16 means one request every 32 steps, each lasting 512 steps.
+  - When load equals the batch limit, random clusters of arrivals still make requests queue.
+
+**Oracle.** A scheduler that reads every request's future routes from the trace and uses them to
+choose. A real scheduler cannot know the future, so whatever the Oracle saves is an upper bound
+on what any batching policy could save.
+
+**Admission vs. sub-batching.**
+- **Admission:** a fixed number of requests decode every step. When one finishes, the scheduler
+  chooses which waiting request takes its place. It costs no speed, because every admitted
+  request still decodes every step.
+- **Sub-batching:** more requests hold KV than decode per step. Each step, the scheduler chooses
+  which half runs, and the other half waits. Each request therefore gets a token only every
+  ~2 steps.
+
+**Window.** How far down the waiting queue admission may choose from. With a window of 1 it is
+FIFO. The larger the window, the more it can save, and the more often old requests are passed
+over.
+
+**Waves.** If one step needs more distinct experts than the K slots hold, Paged Experts runs it
+in several waves of at most K experts. Later waves evict experts of earlier ones. Once most steps
+need several waves, nearly every expert is copied again every step: the slots thrash.
+
+**Replacement policies.** When a missing expert needs a slot and all K are full, the policy
+chooses which resident expert to evict. Every candidate below keeps one number per slot and
+evicts the slot with the lowest number among those the step does not use. This is what
+`paged_experts_decide` already does with LRU, so the kernel change stays small.
+
+- **LRU** (SGLang today): evict the expert that was used least recently. It ignores how often an
+  expert is used. An expert used a hundred times can be pushed out by one used once, if it
+  happened to be idle for a few steps.
+- **LFU:** evict the expert used the fewest times. Counts only grow, so an expert that was popular
+  early keeps its slot long after requests stop using it.
+- **Decayed LFU:** like LFU, but counts halve every *half-life* steps. Frequently and recently used
+  experts stay; experts that were popular and then went idle fade out; one-off experts leave
+  quickly. Too short a half-life behaves like LRU, and too long behaves like LFU. 8–16 steps
+  works best here.
+  - It needs no per-step decay pass. Each slot stores log2(count) + step / half-life, and
+    comparing these values gives the same order as comparing the decayed counts.
+- **SLRU (segmented LRU):** new experts enter a probation segment. An expert used again there
+  moves to a protected segment (80% of the slots here). Victims come from probation first.
+  Experts used only once never reach the protected segment.
+- **LIP (cold insertion):** a new expert enters at the lowest priority. It is evicted next unless it
+  is used again first. This protects residents from one-off experts, but evicts experts that
+  would have been reused a few steps later.
+- **Bypass, and "admit on the second miss":** a bypassed expert is copied for one step and then
+  dropped, so it takes no slot and evicts nobody. The bytes still cross PCIe. "Admit on the
+  second miss" bypasses an expert's first miss and admits it only if it misses again within a
+  window. When the expert was not one-off, that costs an extra copy.
+- **Belady:** evict the expert whose next use is farthest in the future. It needs the future, so
+  it is only a bound. With bypass, it also skips caching an expert whose next use is later than
+  every resident's.
+
 ## Quick start
 
 Requires Python 3.11 or later.
@@ -192,7 +258,10 @@ others.
 With arrivals (offered load 16), the result depends on queueing:
 
 - **At most 16 decoding.** Requests rarely queue (13–35% of steps), so there is little to
-  choose from: savings are 0–1%.
+  choose from: savings are 0–1%. This ran on one seed only, the one with the least queueing.
+  At load 16 the queue swings widely between seeds: steps with waiting requests are 13% vs. 58%
+  (Poisson) and 35% vs. 62% (bursts) for seeds 0 and 1, which is why the FIFO baseline above
+  reports 35–49% as the two-seed mean. This result needs more seeds before it can be relied on.
 - **At most 8 decoding.** The system is overloaded and almost always has a queue. The Oracle
   saves 3–10% with a window of 8 and 6–18% with a window of 32. Its tail queue wait is up to
   about 2× FIFO's.
