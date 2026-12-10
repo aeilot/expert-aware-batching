@@ -61,8 +61,10 @@ cold insertion are not safe either. [→](results/candidates-sample100.md)
   at large batch and small K: Belady with bypass saves 12–33% at batch 16, K/E 10–25%. No
   deployable rule tried so far captures it. [→](results/gap-breakdown-sample100.md)
 
-**Limits.** One model; decode only; FIFO with all requests ready (arrival tests used synthetic
-arrivals); page-in counts rather than measured throughput or TPOT.
+**Limits.** One model; decode only, with replies capped at 512 tokens; FIFO with all requests
+ready (arrival tests used synthetic arrivals); page-in counts rather than measured throughput or
+TPOT. The traces come from a single source; see [Data](#data) for where they come from and what
+they lack.
 
 ## How it works
 
@@ -124,7 +126,6 @@ the full release: the same `hf download` with
 ## Detailed results
 
 In the order the work was done, from batching to replacement.
-
 
 FIFO baselines on the 100-request sample. Full tables:
 [closed](results/fifo-closed-sample100.md) and [open](results/fifo-open-sample100.md).
@@ -305,8 +306,8 @@ A fixed 16-step half-life is the simplest choice. It needs only the step counter
 already has. The usage clock is no better on this data. Belady still saves about 37% on
 average, so these policies recover about a seventh of the gap.
 
-The data has the limitations listed under [Data](#data): decode only, one model, and FIFO with
-all requests ready.
+The data has the limitations listed under [Limitations](#limitations): decode only, one model,
+and FIFO with all requests ready.
 
 ## Related work
 
@@ -349,28 +350,86 @@ A DeepSeek-V4-Flash routed expert is 3 × 4096 × 2048 parameters:
 
 ## Data
 
-The routing traces come from ECB and were recorded on **DeepSeek-V4-Flash-w8a8-mtp** (256
-experts, top-6, routed layers 3–42). The sample has 100 requests; the full set has 4,000. Each
-request has 512 decode tokens, from math, chat, agent, and coding workloads.
+### Where the traces come from
 
-Limitations of this data:
+None of the traces were recorded by us. They come from the Hugging Face dataset
+[`pachi33/ExpertCacheBenchmark`](https://huggingface.co/datasets/pachi33/ExpertCacheBenchmark),
+pinned at revision `e57d183`. It is the companion data of ECB, published by pachi-33, the
+author of RFC #55997.
 
-- No prefill routes, so prefill-based signatures cannot be evaluated yet.
-- No arrival times, so arrivals are synthetic for now.
-- Requests are grouped by task type in the file. The sweeps shuffle them, because unshuffled
-  FIFO would group similar requests by accident and inflate the baseline.
+**Recording.**
+- **Model:** `DeepSeek-V4-Flash-w8a8-mtp`, a W8A8 quantization of DeepSeek-V4-Flash with an MTP
+  draft layer.
+- **How the routes were dumped:** the conversion metadata names the source dump directory
+  `sglang_exprt_dump`, and the prompts were rendered with SGLang's DeepSeek-V4 encoder
+  (`sglang.srt.entrypoints.openai.encoding_dsv4.encode_messages`). So the routes were most
+  likely dumped from SGLang serving the model. The hardware and SGLang version are not
+  documented.
+- **Date:** the routes were converted to uint8 on 2026-10-18.
+
+**Sets.**
+- The full set, `cascade_balanced_4k`, has 4,000 requests: 1,000 each of math, chat, agent and
+  coding/SWE.
+- `sample100` is 100 of those requests, drawn without replacement with seed 20261018. The
+  dataset author checked that its arrays are identical to the full set's.
+
+**Sources.** The requests come from 11 files:
+- math: 400 without tools, 300 proofs, 300 with tools;
+- chat: 4 files of 250;
+- agent: 500 conversational, 500 terminal;
+- coding/SWE: 500 agentic, 500 agentless.
+
+The original `samples.jsonl`, and which public datasets it was built from, are not released.
+
+**Each request.**
+- **Prompt:** every message before the final assistant turn. Prompts average 20 messages and
+  about 47k characters, with a maximum of 553k characters.
+- **What is recorded:** the routes of the 512 tokens the model generated in reply. For each
+  token and layer, the top-6 of 256 experts is stored as a uint8 array of shape (512, 43, 6).
+- **Layers:** layers 0–2 route by token id (hash layers) and are excluded, so the routed
+  layers are 3–42.
+
+**How we use them.**
+- **Development:** sample100, shuffled with seed 0. The first 20 requests profile or tune; the
+  other 80 are evaluated.
+- **Validation:** held out, on the 3,900 requests outside sample100, all together and per task.
+- **Checks:** both sets pass `expertcache validate` (shapes, expert-id range, no duplicate
+  top-k). The per-file `SHA256SUMS` were not verified.
+
+### Limitations
+
+- **Decode only.** There are no prefill routes. Prompts are long, and their prefill pages in
+  many experts; none of that is measured here. Prefill-based signatures cannot be evaluated.
+- **Exactly 512 generated tokens per request.** Generation appears to be capped at 512 tokens.
+  Longer replies, common for agents, may show different locality.
+- **MTP.** Only the routes of accepted tokens are recorded. Rejected drafts, and the experts of
+  the MTP draft layer, are missing.
+- **No timing.** Neither the capture concurrency (4) nor any arrival times are kept. Batches
+  are formed at replay, and the arrival experiments use synthetic arrivals.
+- **One model.** Whether the results hold for other MoE models (Qwen3 MoE, gpt-oss, …) is
+  untested.
+- **Grouped by task in the file.** The requests are stored grouped by task type, so the sweeps
+  shuffle them. Unshuffled FIFO would group similar requests by accident and inflate the
+  baseline.
+- **Terms of use.** The dataset states no license, and its upstream sources are not given. Ask
+  the dataset author before redistributing the data or citing it formally.
 
 ## Repository layout
 
 ```
 src/eab/
   policies/paged_lru.py   Paged Experts cache model (ECB cache policy)
+  policies/belady.py      Belady bounds, with and without bypass
+  policies/diffmoe.py     Diff-MoE and pinned-hot-experts + LRU
+  fastsim.py              fast per-layer replay (identical to ECB) and kernel-friendly candidates
+  oracle.py               scheduling Oracles (admission, sub-batching)
   arrivals.py             arrival processes + FIFO scheduler
   expert_bytes.py         bytes per expert copy
   config.py               ECB run configs
-scripts/sweep_fifo.py     FIFO baseline sweeps
-tests/                    model, scheduler and accounting tests
-results/                  sweep outputs (Markdown + JSON)
+scripts/                  sweeps (FIFO, Oracles, policies, candidates, validation) and analyses
+tests/                    model, scheduler, policy and accounting tests
+results/                  sweep outputs (Markdown + JSON/JSONL)
+docs/related-work.md      literature review
 ```
 
 ## License
