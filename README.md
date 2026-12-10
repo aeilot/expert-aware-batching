@@ -32,6 +32,8 @@ layer's 256 experts kept on the GPU.
      chooses among the next few waiting requests.
    - It saves at most 23–28% when it may pick any waiting request. Then some requests are
      passed over by 75–90 others.
+   - With requests arriving over time and the system below full utilization, it saves at
+     most 4%.
    - Splitting the running batch (sub-batching) saves 4–14% at best, and doubles each
      request's time per token.
 3. **Why: locality lives inside requests.** A request reuses about half of its own recent
@@ -161,7 +163,7 @@ python -m venv .venv
   --revision e57d183b4bf9f0b6bc083c7cf804843b4a7d60a0 \
   --include "router_results_sample100/**" --local-dir dataset
 
-.venv/bin/python -m unittest discover -s tests       # 39 tests
+.venv/bin/python -m unittest discover -s tests       # 40 tests
 .venv/bin/python scripts/sweep_fifo.py closed        # FIFO baseline, fixed concurrency 1/2/4/8/16
 .venv/bin/python scripts/sweep_candidates.py         # replacement candidates (fast replay, resumable)
 ```
@@ -185,6 +187,7 @@ the full release: the same `hf download` with
 | Fast replay (`src/eab/fastsim.py`, identical to ECB) and kernel-friendly candidate policies | ✅ |
 | Where the Belady gap comes from, by batch size | ✅ |
 | Adaptive decay clocks; held-out validation on the full 4K release, per task | ✅ |
+| Open (arrival-driven) admission over seeds and utilizations, on the full release | ✅ |
 | A bypass rule that captures Belady's large-batch gains | ⏳ |
 | Prototype decayed LFU in SGLang Paged Experts (host path, then `paged_experts_decide`) | ⏳ |
 | Deployable expert-aware schedulers | dropped: the Oracles bound them too low (summary, point 2) |
@@ -255,16 +258,31 @@ Only at K=50%, and only with windows of 32 or more, does the Oracle reach the RF
 target. Even then it reorders almost every admission, and some requests are passed by 75–90
 others.
 
-With arrivals (offered load 16), the result depends on queueing:
+**With arrivals, admission saves almost nothing unless the system is overloaded.** These runs
+replay requests arriving over time, Poisson or in bursts of 4, with at most 16 decoding. They
+use the 3,900 held-out requests of the full release (every 4th layer) and 3 seeds, on the fast
+step-by-step replay (`src/eab/fastsched.py`), which matches the ECB runs exactly. See
+[open, full data](results/open-full3900.md) (`scripts/sweep_open.py`). Utilization is offered
+load ÷ 16:
 
-- **At most 16 decoding.** Requests rarely queue (13–35% of steps), so there is little to
-  choose from: savings are 0–1%. This ran on one seed only, the one with the least queueing.
-  At load 16 the queue swings widely between seeds: steps with waiting requests are 13% vs. 58%
-  (Poisson) and 35% vs. 62% (bursts) for seeds 0 and 1, which is why the FIFO baseline above
-  reports 35–49% as the two-seed mean. This result needs more seeds before it can be relied on.
-- **At most 8 decoding.** The system is overloaded and almost always has a queue. The Oracle
-  saves 3–10% with a window of 8 and 6–18% with a window of 32. Its tail queue wait is up to
-  about 2× FIFO's.
+| utilization | steps with requests waiting (Poisson / bursts) | Oracle, window 32, vs FIFO | queue wait p95, FIFO → Oracle (Poisson / bursts) |
+|---|---:|---:|---:|
+| 75% | 12% / 32% | −0.0% to −1.6% | 102 → 86 / 538 → 630 steps |
+| 87.5% | 38% / 57% | −0.3% to −4.1% | 264 → 300 / 1010 → 1385 steps |
+| 100% | 89–91% | −3.0% to −10.3% | 1236 → 2200 / 3627 → 4240 steps |
+
+Seeds agree to within about a point here. Below full utilization, even a clairvoyant admission
+policy saves at most 4% (0.0–0.8% with Poisson arrivals). At 100% the queue keeps growing with
+the number of requests, so that row depends on how many requests are replayed.
+
+**The earlier single-seed result was noisy.** The first open runs used 100 requests and one
+seed. They reported 0–1% savings at load 16 with at most 16 decoding. Rerun over 10 seeds
+([open, sample](results/open-sample100-seeds.md)):
+- The share of steps with requests waiting ranges from 4% to 78% between seeds.
+- The Oracle saves 0.4–3.8% on average (up to 12% on queue-heavy seeds). Its p95 queue wait is
+  about 1.5× FIFO's.
+- With at most 8 decoding (overloaded), the results are stable: 3–9% with a window of 8 and
+  6–17% with a window of 32, as first reported.
 
 **Why regrouping has little to work with.** A request reuses about half of its own recent
 experts, but another request's window covers only 24% of them (31% for the same task, 16% by
@@ -525,6 +543,7 @@ src/eab/
   policies/diffmoe.py     Diff-MoE and pinned-hot-experts + LRU
   fastsim.py              fast per-layer replay (identical to ECB) and kernel-friendly candidates
   oracle.py               scheduling Oracles (admission, sub-batching)
+  fastsched.py            fast step-by-step replay of admission with arrivals
   arrivals.py             arrival processes + FIFO scheduler
   expert_bytes.py         bytes per expert copy
   config.py               ECB run configs

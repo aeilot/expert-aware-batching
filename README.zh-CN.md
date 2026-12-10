@@ -16,6 +16,7 @@
 2. **即使能看到未来，expert 感知的批处理也追不回多少。**
    - 一个能看到所有请求未来路由的调度 Oracle，如果只在接下来几个等待请求里挑，只能省 3–12%。
    - 如果可以从全部等待请求里任意挑，最多省 23–28%。但这时有些请求会被 75–90 个后来的请求插队。
+   - 请求随时间陆续到达、系统没有满负荷时，最多只省 4%。
    - 把正在跑的 batch 拆开轮流跑（sub-batching），最好也只省 4–14%，而且每个请求的单 token 时间翻倍。
 3. **原因：局部性在请求内部。** 一个请求会复用自己最近用过的 expert 的一半左右，而别的请求只覆盖其中的 24%。按任务类型分组，并不能缩小这些请求用到的 expert 总数。[→](results/overlap-sample100.md)
 4. **替换策略的空间大得多。** 在相同约束下（每层 K 个 slot、不允许 bypass），并发不超过 8 个时，知道未来的 Belady 替换在 K/E 25–50% 下能省 36–59%；最好的批处理 Oracle 只省 14–28%。[→](results/cache-belady-sample100.md)
@@ -86,7 +87,7 @@ python -m venv .venv
   --revision e57d183b4bf9f0b6bc083c7cf804843b4a7d60a0 \
   --include "router_results_sample100/**" --local-dir dataset
 
-.venv/bin/python -m unittest discover -s tests       # 39 个测试
+.venv/bin/python -m unittest discover -s tests       # 40 个测试
 .venv/bin/python scripts/sweep_fifo.py closed        # FIFO 基线，并发 1/2/4/8/16
 .venv/bin/python scripts/sweep_candidates.py         # 替换策略候选（快速回放，可断点续跑）
 ```
@@ -109,6 +110,7 @@ python -m venv .venv
 | 快速回放（`src/eab/fastsim.py`，和 ECB 完全一致）和适合放进 kernel 的候选策略 | ✅ |
 | Belady 差距的来源，按 batch 大小 | ✅ |
 | 自适应衰减时钟；在完整 4K 数据上做留出验证，并按任务分开 | ✅ |
+| 有到达过程的 admission：多种子、多种利用率，在完整数据上 | ✅ |
 | 一条能拿到 Belady 大 batch 收益的 bypass 规则 | ⏳ |
 | 在 SGLang Paged Experts 里实现衰减 LFU 原型（先 host 路径，再 `paged_experts_decide`） | ⏳ |
 | 可部署的 expert 感知调度器 | 已放弃：Oracle 给出的上界太低（见结论第 2 条） |
@@ -156,10 +158,20 @@ python -m venv .venv
 
 只有在 K=50%、窗口 ≥32 时，Oracle 才达到 RFC 的 20–30% 目标。即便如此，它几乎每次放请求都在调换顺序，有些请求会被 75–90 个请求插队。
 
-有到达过程时（负载 16），结果取决于排队情况：
+**有到达过程时，除非系统过载，admission 几乎省不了什么。** 这组实验回放随时间陆续到达的请求（Poisson，或每次 4 个成组到达），最多 16 个同时 decode。用的是完整数据集中留出的 3900 个请求（每 4 层取 1 层）和 3 个种子，跑在按步推进的快速回放上（`src/eab/fastsched.py`），它和 ECB 的结果完全一致。见 [open，完整数据](results/open-full3900.md)（`scripts/sweep_open.py`）。利用率 = 负载 ÷ 16：
 
-- **最多 16 个同时 decode。** 请求很少需要排队（13–35% 的步），没什么可挑的：只省 0–1%。这个结果只跑了一个种子，恰好是排队最少的那个。负载 16 时，排队情况在不同种子之间波动很大：种子 0 和种子 1 下，有请求排队的步分别是 13% 和 58%（Poisson）、35% 和 62%（成组到达）。前面 FIFO 基线里的 35–49% 就是两个种子的平均。这个结果需要更多种子才能确认。
-- **最多 8 个同时 decode。** 系统过载，几乎总有请求在排队。Oracle 窗口为 8 时省 3–10%，窗口为 32 时省 6–18%。它的排队时间长尾最多约是 FIFO 的 2 倍。
+| 利用率 | 有请求排队的步（Poisson / 成组） | Oracle 窗口 32 相对 FIFO | p95 排队时间 FIFO → Oracle（Poisson / 成组） |
+|---|---:|---:|---:|
+| 75% | 12% / 32% | −0.0% 到 −1.6% | 102 → 86 / 538 → 630 步 |
+| 87.5% | 38% / 57% | −0.3% 到 −4.1% | 264 → 300 / 1010 → 1385 步 |
+| 100% | 89–91% | −3.0% 到 −10.3% | 1236 → 2200 / 3627 → 4240 步 |
+
+这里不同种子的结果相差约 1 个百分点以内。在没有满负荷时，即使知道未来，admission 也最多省 4%（Poisson 到达时只有 0.0–0.8%）。利用率 100% 时队列会随请求数量不断变长，所以这一行的结果取决于回放了多少个请求。
+
+**之前单种子的结果噪声很大。** 最早的 open 实验只用了 100 个请求和一个种子，报告负载 16、最多 16 个同时 decode 时只省 0–1%。用 10 个种子重跑后（[open，样本](results/open-sample100-seeds.md)）：
+- 有请求排队的步在不同种子之间从 4% 到 78% 不等。
+- Oracle 平均省 0.4–3.8%（排队多的种子最多 12%），p95 排队时间约是 FIFO 的 1.5 倍。
+- 最多 8 个同时 decode（过载）时结果很稳定：窗口 8 省 3–9%，窗口 32 省 6–17%，和最初报告的一致。
 
 **为什么重新分组没什么可利用的。** 一个请求会复用自己最近用过的 expert 的一半左右，但另一个请求的窗口只覆盖其中的 24%（同类任务 31%，随机路由的期望是 16%）。按任务挑的 4 个请求和随机挑的 4 个请求，用到的 expert 一样多（分别是 4 个请求各自用量之和的 0.73 和 0.72）。重合的部分很可能主要是所有请求都会用的热门 expert，任何分组都利用不了（这是推断，没有直接测量）。见 [overlap](results/overlap-sample100.md)（`scripts/overlap.py`）。
 
@@ -331,6 +343,7 @@ src/eab/
   policies/diffmoe.py     Diff-MoE，以及钉热门 expert + LRU
   fastsim.py              按层的快速回放（和 ECB 完全一致）和适合 kernel 的候选策略
   oracle.py               调度 Oracle（admission、sub-batching）
+  fastsched.py            有到达过程时 admission 的按步快速回放
   arrivals.py             到达过程 + FIFO 调度器
   expert_bytes.py         每次 expert 拷贝的字节数
   config.py               ECB 运行配置
