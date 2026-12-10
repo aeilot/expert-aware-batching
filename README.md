@@ -380,10 +380,43 @@ and FIFO with all requests ready.
 
 ## Related work
 
-[`docs/related-work.md`](docs/related-work.md) reviews the closest papers: Diff-MoE (SC '25),
-expert eviction for MoE offloading (arXiv 2611.15842), kernel-managed expert tiering
-(arXiv 2608.12103), CECAR, and others. It also maps out which of our findings are already
-established and which appear new.
+A fuller review, with numbers and what each paper does not cover, is in
+[`docs/related-work.md`](docs/related-work.md).
+
+**Papers.**
+- **Diff-MoE** (SC '25): batched MoE offloading with pinned hot experts, a priority-scored cache
+  and bypass for cold experts. It shows that batching raises misses (our finding 1). In our
+  replay, inside Paged Experts' slots, it does not beat LRU.
+- **Expert eviction for MoE offloading** (arXiv 2611.15842): farthest-next-use eviction copies
+  2.1× fewer experts than LRU at batch 1, without changing routing. Batching is left as future
+  work; our batched Belady results extend it.
+- **Kernel-managed expert tiering** (arXiv 2608.12103): compares LRU, LFU and Belady on
+  trillion-parameter router traces. Merging four request streams dedups only 1.08×.
+- **CECAR** (arXiv 2611.20119) and **local routing consistency** (Liang et al., ICLR 2026):
+  single-request locality and cache-aware routing.
+- **ExpertFlow** (arXiv 2410.17954), **ELDR** (arXiv 2607.00466) and **Bevy**
+  (arXiv 2611.04794): batching or routing requests by expert locality. They are the closest
+  prior work to the RFC's batching idea.
+
+None of these evaluates a clairvoyant bound on expert-aware batching or admission, and none
+compares that bound with replacement headroom (our findings 2–4).
+
+**Engineering context.**
+- **SGLang:** Paged Experts ([#42557](https://github.com/sgl-project/sglang/pull/42557)) uses
+  LRU only, hard-coded in `residency.py` and `paged_experts_decide`. An earlier PR with an
+  LRU/LFU switch ([#29971](https://github.com/sgl-project/sglang/pull/29971)) was closed without
+  merging.
+- **The XPU Paged Experts RFC** ([#46520](https://github.com/sgl-project/sglang/issues/46520)):
+  - The Paged Experts author reports that decayed LFU (half-life ~8–64 tokens) cuts page-ins by
+    4–7% on Qwen3-Next and 8–16% on DeepSeek-V4.1-Flash at low residency, and that long
+    half-lives hurt mixed workloads.
+  - The RFC plans a device-neutral LFRU behind a switch, with half-life sensitivity as a
+    priority experiment.
+  - It also plans "read in place on first touch, page in on second touch".
+  - Our results bear directly on both plans: decayed LFU with 8–16 steps is never worse than
+    LRU, and second-miss admission is not safe.
+- **vLLM:** an open PR ([vllm#37190](https://github.com/vllm-project/vllm/pull/37190)) adds
+  expert CPU offloading with an LFRU GPU cache.
 
 ## What is modeled
 

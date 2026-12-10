@@ -233,7 +233,25 @@ bypass 在 batch 大、K 小时作用最大。batch 4、K=10% 时，Belady 不�
 
 ## 相关工作
 
-[`docs/related-work.md`](docs/related-work.md)（英文）整理了最相关的论文：Diff-MoE（SC '25）、MoE 卸载中的 expert 换出（arXiv 2611.15842）、内核管理的 expert 分层（arXiv 2608.12103）、CECAR 等。它也列出了我们的哪些发现已有前人做过、哪些看起来是新的。
+更完整的综述（包括具体数字，以及每篇论文没有覆盖的内容）见 [`docs/related-work.md`](docs/related-work.md)（英文）。
+
+**论文。**
+- **Diff-MoE**（SC '25）：batch 场景下的 MoE 卸载，钉住热门 expert，用优先级分数管理缓存，冷门 expert 做 bypass。它说明了 batch 会让 miss 增加（我们的结论 1）。在我们的回放里，放进 Paged Experts 的 slot 约束后，它没有比 LRU 好。
+- **MoE 卸载中的 expert 换出**（arXiv 2611.15842）：不改路由，只换出下一次使用最远的 expert，batch 1 时拷贝比 LRU 少 2.1 倍。batch 场景留作未来工作；我们在 batch 下的 Belady 结果是它的延伸。
+- **内核管理的 expert 分层**（arXiv 2608.12103）：在万亿参数模型的路由 trace 上比较了 LRU、LFU 和 Belady。把 4 条请求流合并时，去重只有 1.08 倍。
+- **CECAR**（arXiv 2611.20119）和**局部路由一致性**（Liang 等，ICLR 2026）：研究单请求的局部性，以及感知缓存的路由。
+- **ExpertFlow**（arXiv 2410.17954）、**ELDR**（arXiv 2607.00466）和 **Bevy**（arXiv 2611.04794）：按 expert 局部性来组 batch 或路由请求，是和 RFC 的批处理思路最接近的前人工作。
+
+这些工作都没有评估 expert 感知批处理或 admission 的"知道未来"上界，也没有把这个上界和替换策略的空间放在一起比较（我们的结论 2–4）。
+
+**工程背景。**
+- **SGLang：** Paged Experts（[#42557](https://github.com/sgl-project/sglang/pull/42557)）只有 LRU，写死在 `residency.py` 和 `paged_experts_decide` 里。更早一个带 LRU/LFU 开关的 PR（[#29971](https://github.com/sgl-project/sglang/pull/29971)）没有合并就关闭了。
+- **XPU 版 Paged Experts 的 RFC**（[#46520](https://github.com/sgl-project/sglang/issues/46520)）：
+  - Paged Experts 的作者在里面提到：衰减 LFU（半衰期约 8–64 个 token）在低驻留比例下，比 LRU 少换入 4–7%（Qwen3-Next）和 8–16%（DeepSeek-V4.1-Flash），而长半衰期在混合负载下有害。
+  - 该 RFC 计划做一个与设备无关、通过开关启用的 LFRU，并把半衰期敏感性列为优先实验。
+  - 它还计划做"第一次访问直接从 host 读、第二次才换入"。
+  - 我们的结果和这两项计划直接相关：8–16 步半衰期的衰减 LFU 从不比 LRU 差，而"第二次 miss 才准入"不安全。
+- **vLLM：** 一个尚未合并的 PR（[vllm#37190](https://github.com/vllm-project/vllm/pull/37190)）加入了 expert CPU 卸载和 LFRU 的 GPU 缓存。
 
 ## 模型说明
 
