@@ -1,6 +1,7 @@
 # expert-aware-batching
 
-**How many expert copies could smarter decode batching save in SGLang Paged Experts?**
+**How many expert copies could smarter decode batching save in SGLang Paged Experts? Little.
+The cache's replacement policy matters more.**
 
 [SGLang Paged Experts](https://docs.sglang.io/docs/advanced_features/paged_experts) keeps only K
 of each MoE layer's experts on the GPU and copies the rest from host memory on demand. When
@@ -11,7 +12,55 @@ that use similar experts into the same batch.
 
 This repository is the RFC's **M0: an offline trace replay**. Before anyone changes SGLang's
 scheduler, it measures how many expert copies different batching policies would save, using
-real routing traces and a faithful model of Paged Experts' cache.
+real routing traces and a faithful model of Paged Experts' cache. It then asks the same
+question of the cache's replacement policy.
+
+## Summary
+
+All numbers count expert page-ins (host-to-device copies) per output token, against SGLang's
+LRU. The data is DeepSeek-V4-Flash routing traces from
+[ExpertCacheBenchmark](https://github.com/pachi-33/ExpertCacheBenchmark). K/E is the share of a
+layer's 256 experts kept on the GPU.
+
+1. **Batching is expensive for the cache.** With 4 concurrent requests, page-ins per token rise
+   by 40–88% over one request at a time; with 16, by 53–161% (K/E 10–50%).
+   [→](#detailed-results)
+2. **Expert-aware batching recovers little, even with perfect foresight.**
+   - A scheduling Oracle that sees every request's future routes saves only 3–12% when it
+     chooses among the next few waiting requests.
+   - It saves at most 23–28% when it may pick any waiting request. Then some requests are
+     passed over by 75–90 others.
+   - Splitting the running batch (sub-batching) saves 4–14% at best, and doubles each
+     request's time per token.
+3. **Why: locality lives inside requests.** A request reuses about half of its own recent
+   experts, but another request covers only 24% of them. Grouping requests by task does not
+   shrink their expert union. [→](results/overlap-sample100.md)
+4. **The replacement policy has far more room.** Under the same constraints (K slots per
+   layer, no bypass) and with up to 8 concurrent requests, clairvoyant Belady replacement
+   saves 36–59% at K/E 25–50%. The best batching Oracle saves 14–28%.
+   [→](results/cache-belady-sample100.md)
+5. **Published policies do not capture it here.** Diff-MoE (SC '25) is much worse than LRU
+   with its paper's parameters. Re-tuned, it only matches LRU. Pinning hot experts hurts at
+   every K. [→](results/policies-sample100.md), [→](results/diffmoe-tuning-b1-sample100.md)
+6. **A small, safe change does help: decayed LFU with a 16-step half-life.** It keeps one
+   priority per slot, so it fits the existing `paged_experts_decide` kernel and its step
+   counter. Held-out validation used 3,900 requests, all together and per task (math, chat,
+   agent, coding), over K/E 10/25/50% and batch 1/4/16: 45 cells in all. It is **never
+   worse than LRU**, saves **5.0% on average** (5.2–6.4% per task), and saves up to 16% at
+   K/E 50% and batch 16. [→](results/full4k.md)
+
+**What to avoid.** Half-lives of 64 steps or more, and plain LFU, keep stale experts. They are
+much worse than LRU at large K, by up to +163% on the sample. "Admit on the second miss" and
+cold insertion are not safe either. [→](results/candidates-sample100.md)
+
+**What is still open.**
+- Belady saves about 37% on average, so decayed LFU recovers only about a seventh of the gap.
+- The largest remaining room is bypass (using an expert for one step without giving it a slot)
+  at large batch and small K: Belady with bypass saves 12–33% at batch 16, K/E 10–25%. No
+  deployable rule tried so far captures it. [→](results/gap-breakdown-sample100.md)
+
+**Limits.** One model; decode only; FIFO with all requests ready (arrival tests used synthetic
+arrivals); page-in counts rather than measured throughput or TPOT.
 
 ## How it works
 
@@ -43,11 +92,14 @@ python -m venv .venv
   --include "router_results_sample100/**" --local-dir dataset
 
 .venv/bin/python -m unittest discover -s tests       # 39 tests
-.venv/bin/python scripts/sweep_fifo.py closed        # fixed concurrency 1/2/4/8/16
-.venv/bin/python scripts/sweep_fifo.py open          # Poisson / burst arrivals
+.venv/bin/python scripts/sweep_fifo.py closed        # FIFO baseline, fixed concurrency 1/2/4/8/16
+.venv/bin/python scripts/sweep_candidates.py         # replacement candidates (fast replay, resumable)
 ```
 
-Results are written to `results/`.
+Results are written to `results/`. The held-out validation (`scripts/validate_full.py`) also needs
+the full release: the same `hf download` with
+`--include "cascade_balanced_4k/router_results_uint8/benchmark.json" --include "cascade_balanced_4k/router_results_uint8/routes/*"`
+(about 0.5 GB).
 
 ## Status
 
@@ -63,10 +115,14 @@ Results are written to `results/`.
 | Fast replay (`src/eab/fastsim.py`, identical to ECB) and kernel-friendly candidate policies | ✅ |
 | Where the Belady gap comes from, by batch size | ✅ |
 | Adaptive decay clocks; held-out validation on the full 4K release, per task | ✅ |
-| Deployable expert-aware schedulers (decode-history signatures, no future routes) | ⏳ |
-| Real agent arrival timelines ([cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126)) | ⏳ |
+| A bypass rule that captures Belady's large-batch gains | ⏳ |
+| Prototype decayed LFU in SGLang Paged Experts (host path, then `paged_experts_decide`) | ⏳ |
+| Deployable expert-aware schedulers | dropped: the Oracles bound them too low (summary, point 2) |
 
-## Results so far
+## Detailed results
+
+In the order the work was done, from batching to replacement.
+
 
 FIFO baselines on the 100-request sample. Full tables:
 [closed](results/fifo-closed-sample100.md) and [open](results/fifo-open-sample100.md).
