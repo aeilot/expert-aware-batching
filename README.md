@@ -62,6 +62,7 @@ Results are written to `results/`.
 | Deployable replacement: pinned hot experts and Diff-MoE inside K slots, Belady with bypass | ✅ |
 | Fast replay (`src/eab/fastsim.py`, identical to ECB) and kernel-friendly candidate policies | ✅ |
 | Where the Belady gap comes from, by batch size | ✅ |
+| Adaptive decay clocks; held-out validation on the full 4K release, per task | ✅ |
 | Deployable expert-aware schedulers (decode-history signatures, no future routes) | ⏳ |
 | Real agent arrival timelines ([cc-traces](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126)) | ⏳ |
 
@@ -225,8 +226,29 @@ At batch 16 with K=10–25%, most steps run in several waves and every policy la
 percent. There, the LRU variant that differs only in tie-breaking already moves the result by
 2% at K=25%. The deployable policies remain far from Belady.
 
-The data has the limitations listed under [Data](#data): 100 requests, decode only, LRU
-residency.
+**Held-out validation on the full release.** The candidates were chosen on sample100. They were
+then validated on the other 3,900 requests of ECB's full release: all of them together, and each
+task type on its own. That gives 45 cells: 5 workloads × 3 K × 3 batch sizes. Every 4th routed
+layer is used. See [full4k](results/full4k.md) (`scripts/validate_full.py`).
+
+| policy | mean change vs LRU (all / math / chat / agent / coding) | worst of 45 cells |
+|---|---|---:|
+| decayed LFU, half-life 16 steps | −5.0% / −6.4% / −5.2% / −5.4% / −6.1% | −0.1% |
+| decayed LFU, usage clock (half-life 2 K-uses) | −4.9% / −5.8% / −5.1% / −5.3% / −5.8% | −0.1% |
+| decayed LFU, half-life 8 steps | −4.5% / −5.3% / −4.7% / −5.0% / −5.0% | −0.1% |
+| SLRU, 80% protected | −3.7% / −3.8% / −3.8% / −3.9% / −3.9% | −0.1% |
+| decayed LFU, half-life 32 steps | −3.1% / −5.6% / −3.0% / −3.0% / −5.5% | −0.1% |
+
+All five are never worse than LRU, in any task, K or batch. The sample's results carry over:
+the 16-step half-life averages −5.2% on the sample and −5.0% held out. Savings reach about 16%
+at K=50% and batch 16 (math, coding).
+
+A fixed 16-step half-life is the simplest choice. It needs only the step counter the kernel
+already has. The usage clock is no better on this data. Belady still saves about 37% on
+average, so these policies recover about a seventh of the gap.
+
+The data has the limitations listed under [Data](#data): decode only, one model, and FIFO with
+all requests ready.
 
 ## Related work
 
